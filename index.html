@@ -1,0 +1,1465 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  onSnapshot, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc
+} from 'firebase/firestore';
+import { 
+  Plus, 
+  Trash2, 
+  Edit, 
+  Printer, 
+  Calendar, 
+  User, 
+  Phone, 
+  Activity, 
+  Clock, 
+  Info,
+  ChevronRight,
+  AlertCircle,
+  FileText,
+  UserCheck,
+  Check,
+  Award,
+  Heart,
+  Search,
+  RefreshCw,
+  X,
+  HelpCircle,
+  CheckCircle2
+} from 'lucide-react';
+
+// ==========================================
+// 安全解析環境變數與安全初始化 (防範 ReferenceError 部署失敗)
+// ==========================================
+let firebaseConfig = {
+  apiKey: "",
+  authDomain: "",
+  projectId: "sandbox-placeholder",
+  storageBucket: "",
+  messagingSenderId: "",
+  appId: ""
+};
+
+if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+  try {
+    firebaseConfig = JSON.parse(__firebase_config);
+  } catch (e) {
+    console.error("解析 Firebase 配置時發生錯誤", e);
+  }
+}
+
+// 建立實體
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'early-therapy-tracker';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [cases, setCases] = useState([]);
+  const [currentCase, setCurrentCase] = useState(null);
+  const [showCaseModal, setShowCaseModal] = useState(false);
+  const [showRecordModal, setShowRecordModal] = useState(false);
+  const [isPrintMode, setIsPrintMode] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  
+  // 自訂對話框 State (安全替代 alert / confirm)
+  const [dialog, setDialog] = useState({
+    isOpen: false,
+    type: 'confirm', // 'confirm' | 'alert'
+    title: '',
+    message: '',
+    onConfirm: null,
+    onCancel: null
+  });
+
+  // 表單狀態
+  const [caseForm, setCaseForm] = useState({
+    id: '',
+    name: '',
+    birthday: '',
+    startDate: '',
+    endDate: '',
+    caregiver: '',
+    phone: '',
+    therapist: '',
+    specialty: '',
+    initialBehavior: '',
+    targetBehavior: '',
+    type: 'early' // 'early' = 早療, 'weak' = 弱療
+  });
+
+  const [recordForm, setRecordForm] = useState({
+    id: '',
+    date: new Date().toISOString().split('T')[0],
+    month: new Date().toISOString().substring(0, 7), // YYYY-MM
+    activity: '',
+    score: '2', // 預設達到目標 2 分
+    homeSuggestion: '',
+    parentFeedback: '',
+    parentStatus: '✔', // 預設可順利執行
+    parentSignature: ''
+  });
+
+  // 安全對話框觸發器
+  const triggerConfirm = (title, message, onConfirmCallback) => {
+    setDialog({
+      isOpen: true,
+      type: 'confirm',
+      title,
+      message,
+      onConfirm: () => {
+        onConfirmCallback();
+        closeDialog();
+      },
+      onCancel: closeDialog
+    });
+  };
+
+  const triggerAlert = (title, message) => {
+    setDialog({
+      isOpen: true,
+      type: 'alert',
+      title,
+      message,
+      onConfirm: closeDialog,
+      onCancel: null
+    });
+  };
+
+  const closeDialog = () => {
+    setDialog(prev => ({ ...prev, isOpen: false }));
+  };
+
+  // 驗證流程 (規則 3: 先 Auth 再進行任何讀寫)
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Firebase 驗證初始化失敗:", error);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (usr) => {
+      setUser(usr);
+      if (!usr) setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 雲端資料同步監聽 (規則 1 & 規則 2: 嚴格沙盒路徑、不使用複合查詢)
+  useEffect(() => {
+    if (!user) return;
+    
+    const casesCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'cases');
+    setLoading(true);
+    
+    // 只使用最簡單的監聽，後續過濾與排序在記憶體中處理
+    const unsubscribe = onSnapshot(casesCollectionRef, (snapshot) => {
+      const casesList = [];
+      snapshot.forEach((doc) => {
+        casesList.push({ id: doc.id, ...doc.data() });
+      });
+      // 於 JS 記憶體中排序個案名稱
+      casesList.sort((a, b) => b.name.localeCompare(a.name));
+      setCases(casesList);
+      setLoading(false);
+
+      // 如果有當前選取的個案，同步更新其最新狀態
+      if (currentCase) {
+        const updated = casesList.find(c => c.id === currentCase.id);
+        if (updated) {
+          setCurrentCase(updated);
+        }
+      }
+    }, (error) => {
+      console.error("Firestore 同步失敗:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // 儲存個案 (新增或編輯)
+  const handleSaveCase = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+
+    if (!caseForm.name.trim()) {
+      triggerAlert("輸入錯誤", "請務必填寫兒童姓名！");
+      return;
+    }
+
+    const casesCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'cases');
+    const caseData = {
+      name: caseForm.name,
+      birthday: caseForm.birthday,
+      startDate: caseForm.startDate,
+      endDate: caseForm.endDate,
+      caregiver: caseForm.caregiver,
+      phone: caseForm.phone,
+      therapist: caseForm.therapist,
+      specialty: caseForm.specialty,
+      initialBehavior: caseForm.initialBehavior,
+      targetBehavior: caseForm.targetBehavior,
+      type: caseForm.type,
+      records: caseForm.id ? (cases.find(c => c.id === caseForm.id)?.records || []) : [],
+      updatedAt: new Date().toISOString()
+    };
+
+    try {
+      if (caseForm.id) {
+        // 編輯現有
+        const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'cases', caseForm.id);
+        await updateDoc(docRef, caseData);
+      } else {
+        // 新增個案
+        caseData.createdAt = new Date().toISOString();
+        const docRef = await addDoc(casesCollectionRef, caseData);
+        setCurrentCase({ id: docRef.id, ...caseData });
+      }
+      setShowCaseModal(false);
+      resetCaseForm();
+    } catch (err) {
+      console.error("儲存個案資料發生異常:", err);
+      triggerAlert("系統錯誤", "無法儲存個案，請稍後再試。");
+    }
+  };
+
+  // 刪除個案
+  const handleDeleteCase = async (caseId) => {
+    triggerConfirm(
+      "安全確認", 
+      "您確定要徹底刪除此位個案以及他所有的課堂療育紀錄嗎？此動作將無法還原。", 
+      async () => {
+        try {
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'cases', caseId);
+          await deleteDoc(docRef);
+          if (currentCase?.id === caseId) {
+            setCurrentCase(null);
+          }
+        } catch (err) {
+          console.error("刪除個案失敗:", err);
+          triggerAlert("系統錯誤", "刪除個案失敗。");
+        }
+      }
+    );
+  };
+
+  // 儲存單次療育課程記錄
+  const handleSaveRecord = async (e) => {
+    e.preventDefault();
+    if (!user || !currentCase) return;
+
+    const newRecord = {
+      id: recordForm.id || crypto.randomUUID(),
+      date: currentCase.type === 'early' ? recordForm.date : '',
+      month: currentCase.type === 'weak' ? recordForm.month : '',
+      activity: recordForm.activity,
+      score: parseInt(recordForm.score),
+      homeSuggestion: recordForm.homeSuggestion,
+      parentFeedback: recordForm.parentFeedback,
+      parentStatus: recordForm.parentStatus,
+      parentSignature: recordForm.parentSignature || '家長已閱',
+      createdAt: new Date().toISOString()
+    };
+
+    let updatedRecords = [...(currentCase.records || [])];
+    if (recordForm.id) {
+      // 編輯現有課堂紀錄
+      updatedRecords = updatedRecords.map(r => r.id === recordForm.id ? { ...r, ...newRecord } : r);
+    } else {
+      // 新增課堂紀錄
+      updatedRecords.push(newRecord);
+    }
+
+    // 依據時間自動於記憶體中進行排序 (早療用 date, 弱療用 month)
+    updatedRecords.sort((a, b) => {
+      const dateA = currentCase.type === 'early' ? a.date : a.month;
+      const dateB = currentCase.type === 'early' ? b.date : b.month;
+      return new Date(dateA) - new Date(dateB);
+    });
+
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'cases', currentCase.id);
+      await updateDoc(docRef, { records: updatedRecords });
+      setShowRecordModal(false);
+      resetRecordForm();
+    } catch (err) {
+      console.error("儲存療育紀錄失敗:", err);
+      triggerAlert("系統錯誤", "無法儲存課堂紀錄，請確認您的連線。");
+    }
+  };
+
+  // 刪除單次課堂紀錄
+  const handleDeleteRecord = async (recordId) => {
+    triggerConfirm(
+      "刪除紀錄", 
+      "您確定要刪除此筆課堂服務紀錄嗎？", 
+      async () => {
+        const updatedRecords = currentCase.records.filter(r => r.id !== recordId);
+        try {
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'cases', currentCase.id);
+          await updateDoc(docRef, { records: updatedRecords });
+        } catch (err) {
+          console.error("刪除失敗:", err);
+          triggerAlert("系統錯誤", "無法刪除該紀錄。");
+        }
+      }
+    );
+  };
+
+  const resetCaseForm = () => {
+    setCaseForm({
+      id: '',
+      name: '',
+      birthday: '',
+      startDate: '',
+      endDate: '',
+      caregiver: '',
+      phone: '',
+      therapist: '',
+      specialty: '',
+      initialBehavior: '',
+      targetBehavior: '',
+      type: 'early'
+    });
+  };
+
+  const resetRecordForm = () => {
+    setRecordForm({
+      id: '',
+      date: new Date().toISOString().split('T')[0],
+      month: new Date().toISOString().substring(0, 7),
+      activity: '',
+      score: '2',
+      homeSuggestion: '',
+      parentFeedback: '',
+      parentStatus: '✔',
+      parentSignature: ''
+    });
+  };
+
+  const openEditCase = (c) => {
+    setCaseForm({
+      id: c.id,
+      name: c.name,
+      birthday: c.birthday || '',
+      startDate: c.startDate || '',
+      endDate: c.endDate || '',
+      caregiver: c.caregiver || '',
+      phone: c.phone || '',
+      therapist: c.therapist || '',
+      specialty: c.specialty || '',
+      initialBehavior: c.initialBehavior || '',
+      targetBehavior: c.targetBehavior || '',
+      type: c.type || 'early'
+    });
+    setShowCaseModal(true);
+  };
+
+  const openEditRecord = (rec) => {
+    setRecordForm({
+      id: rec.id,
+      date: rec.date || '',
+      month: rec.month || '',
+      activity: rec.activity || '',
+      score: rec.score ? rec.score.toString() : '2',
+      homeSuggestion: rec.homeSuggestion || '',
+      parentFeedback: rec.parentFeedback || '',
+      parentStatus: rec.parentStatus || '✔',
+      parentSignature: rec.parentSignature || ''
+    });
+    setShowRecordModal(true);
+  };
+
+  // 西元日期轉民國日期格式
+  const formatROCDate = (dateStr) => {
+    if (!dateStr) return '  年  月  日';
+    const parts = dateStr.split('-');
+    if (parts.length !== 3) return dateStr;
+    const year = parseInt(parts[0]) - 1911;
+    return `${year} 年 ${parts[1]} 月 ${parts[2]} 日`;
+  };
+
+  const getScoreColor = (score) => {
+    switch (score) {
+      case 3: return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+      case 2: return 'bg-teal-50 text-teal-800 border-teal-200';
+      case 1: return 'bg-amber-50 text-amber-800 border-amber-200';
+      case 0: return 'bg-slate-50 text-slate-800 border-slate-200';
+      case -1: return 'bg-rose-50 text-rose-800 border-rose-200';
+      default: return 'bg-slate-50 text-slate-800 border-slate-200';
+    }
+  };
+
+  const getScoreText = (score) => {
+    const mapping = {
+      '3': '超過目標行為 (3分)',
+      '2': '達到目標行為 (2分)',
+      '1': '未達目標但有進步 (1分)',
+      '0': '與期初現況一樣 (0分)',
+      '-1': '比期初退步 (-1分)'
+    };
+    return mapping[score] || `${score} 分`;
+  };
+
+  const filteredCases = cases.filter(c => 
+    c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    (c.therapist && c.therapist.toLowerCase().includes(searchQuery.toLowerCase()))
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col print:bg-white print:text-black">
+      
+      {/* 導覽列 (列印時自動隱藏) */}
+      <header className="bg-emerald-700 text-white shadow-md print:hidden transition-all duration-300">
+        <div className="max-w-7xl mx-auto px-4 py-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row justify-between items-center gap-4">
+          <div className="flex items-center gap-3">
+            <div className="bg-emerald-800 p-2.5 rounded-xl border border-emerald-600/50 shadow-inner">
+              <Activity className="h-8 w-8 text-emerald-100 animate-pulse" />
+            </div>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight flex items-center gap-2">
+                臺中市早期/弱勢療育服務紀錄個案雲端系統
+              </h1>
+              <p className="text-xs text-emerald-100/90 mt-0.5 font-light">
+                符合 孫世恆副教授 編制之早療（每週適用）與弱療（每月適用）服務記錄表規範
+              </p>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-3">
+            {user ? (
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-600 border border-emerald-500 shadow-sm text-emerald-50">
+                <span className="h-2 w-2 rounded-full bg-green-300 animate-ping"></span>
+                雲端安全連線中
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-rose-600 text-white">
+                連線初始化中...
+              </span>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* A4列印預覽引導橫條 */}
+      {isPrintMode && (
+        <div className="bg-amber-50 border-b border-amber-200 py-3 px-4 print:hidden sticky top-0 z-50 shadow-md">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-amber-800">
+              <Info className="h-5 w-5 text-amber-600 shrink-0" />
+              <span className="text-sm font-medium">
+                您正處於<strong>「官方 A4 表格列印預覽」</strong>。本版面已精細規劃，點擊右側按鈕即可完美輸出或另存為 PDF。
+              </span>
+            </div>
+            <div className="flex gap-2 w-full sm:w-auto">
+              <button 
+                onClick={() => window.print()}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center px-4.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow transition"
+              >
+                <Printer className="h-4 w-4 mr-1.5" /> 立即列印 / 另存PDF
+              </button>
+              <button 
+                onClick={() => setIsPrintMode(false)}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center px-4 py-2 bg-slate-200 text-slate-800 text-xs font-bold rounded-lg hover:bg-slate-300 transition"
+              >
+                返回編輯系統
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 系統主工作區 */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 flex gap-6 print:p-0 print:max-w-full print:w-full">
+        
+        {isPrintMode ? (
+          /* ==========================================
+             官方 A4 列印模式
+             ========================================== */
+          <div className="w-full bg-white p-4 md:p-8 rounded-2xl border border-slate-200 shadow-sm print:border-0 print:shadow-none print:p-0">
+            {currentCase ? (
+              <PrintTemplate caseData={currentCase} formatROCDate={formatROCDate} />
+            ) : (
+              <div className="text-center py-16">
+                <AlertCircle className="h-12 w-12 text-slate-400 mx-auto mb-4" />
+                <p className="text-slate-500 text-lg">無選取個案，請先返回系統選擇個案再進入列印預覽。</p>
+                <button 
+                  onClick={() => setIsPrintMode(false)}
+                  className="mt-4 px-6 py-2.5 bg-emerald-600 text-white font-semibold rounded-lg hover:bg-emerald-700 transition"
+                >
+                  返回個案名單
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          /* ==========================================
+             網頁後台編輯模式
+             ========================================== */
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 w-full">
+            
+            {/* 左側：個案名冊與基本操作 (佔比 4) */}
+            <div className="lg:col-span-4 flex flex-col gap-6">
+              
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden flex flex-col h-[520px]">
+                <div className="p-4 bg-slate-50 border-b border-slate-200/80 flex justify-between items-center">
+                  <h2 className="font-bold text-slate-900 flex items-center gap-2">
+                    <UserCheck className="h-5 w-5 text-emerald-600" />
+                    兒童個案名冊
+                    <span className="ml-1 text-xs bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full font-bold">
+                      {cases.length}
+                    </span>
+                  </h2>
+                  <button
+                    onClick={() => { resetCaseForm(); setShowCaseModal(true); }}
+                    className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm transition"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 新增個案
+                  </button>
+                </div>
+
+                {/* 搜尋過濾器 */}
+                <div className="p-3 border-b border-slate-100 bg-white relative">
+                  <span className="absolute left-6 top-1/2 -translate-y-1/2 text-slate-400">
+                    <Search className="h-4 w-4" />
+                  </span>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="搜尋兒童姓名、治療師姓名..."
+                    className="w-full pl-9 pr-4 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                </div>
+
+                {/* 個案列表渲染 */}
+                {loading ? (
+                  <div className="flex-1 flex flex-col items-center justify-center text-slate-400 gap-2">
+                    <RefreshCw className="h-7 w-7 animate-spin text-emerald-600" />
+                    <span className="text-xs">載入雲端資料中...</span>
+                  </div>
+                ) : filteredCases.length === 0 ? (
+                  <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-slate-400">
+                    <AlertCircle className="h-10 w-10 text-slate-300 mb-2" />
+                    <p className="text-sm font-semibold">找不到任何個案</p>
+                    <p className="text-xs mt-1">請調整關鍵字或點擊上方「新增個案」建立。</p>
+                  </div>
+                ) : (
+                  <div className="flex-1 overflow-y-auto divide-y divide-slate-100 bg-white">
+                    {filteredCases.map((c) => (
+                      <div 
+                        key={c.id}
+                        onClick={() => setCurrentCase(c)}
+                        className={`p-3.5 flex items-center justify-between cursor-pointer transition-all hover:bg-emerald-50/20 ${
+                          currentCase?.id === c.id ? 'bg-emerald-50/50 border-l-4 border-emerald-600' : ''
+                        }`}
+                      >
+                        <div className="flex-1 min-w-0 pr-2">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900 truncate">{c.name}</span>
+                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider ${
+                              c.type === 'weak' ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'
+                            }`}>
+                              {c.type === 'weak' ? '國小弱療' : '學前早療'}
+                            </span>
+                          </div>
+                          
+                          <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1">
+                            <Calendar className="h-3 w-3 text-slate-400" /> 
+                            生日：{c.birthday ? formatROCDate(c.birthday) : '未填'}
+                          </p>
+                          
+                          {c.therapist && (
+                            <p className="text-[11px] text-slate-400 mt-0.5">
+                              專業師資：{c.therapist} ({c.specialty || '未設定'})
+                            </p>
+                          )}
+                        </div>
+
+                        {/* 個案快速編輯按鈕 */}
+                        <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+                          <button
+                            onClick={() => openEditCase(c)}
+                            title="編輯基本資料"
+                            className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition"
+                          >
+                            <Edit className="h-4 w-4" />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteCase(c.id)}
+                            title="刪除個案"
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                          <ChevronRight className="h-4.5 w-4.5 text-slate-300 ml-1" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 早療弱療差異說明欄位 */}
+              <div className="bg-gradient-to-br from-emerald-50 to-teal-50 rounded-2xl p-4.5 border border-emerald-100/60 shadow-sm text-xs text-slate-700 leading-relaxed">
+                <h3 className="font-bold flex items-center gap-2 mb-2 text-sm text-emerald-950">
+                  <Award className="h-4 w-4 text-emerald-600" />
+                  填寫及申報規格指南
+                </h3>
+                <ul className="space-y-2 list-none pl-0">
+                  <li className="flex items-start gap-1.5">
+                    <span className="text-emerald-600 font-bold">●</span>
+                    <div><strong>學齡前早療（每週填寫一次）：</strong>適用於學齡前發展遲緩與障礙幼童，以「日」為單位。</div>
+                  </li>
+                  <li className="flex items-start gap-1.5">
+                    <span className="text-emerald-600 font-bold">●</span>
+                    <div><strong>國小弱勢療育（每月填寫一次）：</strong>適用於國小身障或弱勢學童，以「月」為單位。</div>
+                  </li>
+                  <li className="flex items-start gap-1.5">
+                    <span className="text-emerald-600 font-bold">●</span>
+                    <div><strong>表現指標與執行狀態：</strong>點評居家活動時，利用 ✔ ✖ Δ ○ 四種狀態，自動產出對應報告欄位。</div>
+                  </li>
+                </ul>
+              </div>
+
+            </div>
+
+            {/* 右側：課堂療育紀錄工作台 (佔比 8) */}
+            <div className="lg:col-span-8 flex flex-col gap-6">
+              
+              {currentCase ? (
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden flex flex-col">
+                  
+                  {/* 個案標題基礎詳情資訊 */}
+                  <div className="p-6 bg-gradient-to-r from-emerald-50/30 via-teal-50/10 to-white border-b border-slate-200/80">
+                    <div className="flex flex-col sm:flex-row justify-between items-start gap-4">
+                      <div>
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <h2 className="text-2xl font-black text-slate-900 tracking-tight">{currentCase.name}</h2>
+                          <span className={`text-xs font-bold px-3 py-0.5 rounded-full ${
+                            currentCase.type === 'weak' ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'
+                          }`}>
+                            {currentCase.type === 'weak' ? '弱勢療育（每月記錄一次）' : '早期療育（每週記錄一次）'}
+                          </span>
+                        </div>
+                        
+                        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-2.5 mt-5 text-xs sm:text-sm text-slate-600">
+                          <div><span className="text-slate-400 font-medium">兒童生日：</span>{currentCase.birthday ? formatROCDate(currentCase.birthday) : '未填寫'}</div>
+                          <div><span className="text-slate-400 font-medium">主要照顧者：</span>{currentCase.caregiver || '未填寫'}</div>
+                          <div><span className="text-slate-400 font-medium">聯絡電話：</span>{currentCase.phone || '未填寫'}</div>
+                          <div><span className="text-slate-400 font-medium">療育人員：</span>{currentCase.therapist || '未填寫'}</div>
+                          <div><span className="text-slate-400 font-medium">專業職別：</span>{currentCase.specialty || '未填寫'}</div>
+                          <div>
+                            <span className="text-slate-400 font-medium">療育期間：</span>
+                            {currentCase.startDate ? `${formatROCDate(currentCase.startDate)} ~ ${currentCase.endDate ? formatROCDate(currentCase.endDate) : '至今'}` : '未填寫'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 主要操作按鈕 */}
+                      <div className="flex gap-2 w-full sm:w-auto shrink-0 flex-wrap">
+                        <button
+                          onClick={() => { resetRecordForm(); setShowRecordModal(true); }}
+                          className="flex-1 sm:flex-none inline-flex justify-center items-center px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm transition"
+                        >
+                          <Plus className="h-4 w-4 mr-1.5" /> 新增課堂紀錄
+                        </button>
+                        <button
+                          onClick={() => setIsPrintMode(true)}
+                          className="flex-1 sm:flex-none inline-flex justify-center items-center px-4 py-2.5 bg-white hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold shadow-sm border border-slate-200 transition"
+                        >
+                          <Printer className="h-4 w-4 mr-1.5" /> 列印 / 匯出官方 A4 表格
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 能力起訖期初與預設目標 */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6 pt-6 border-t border-slate-200/60">
+                      <div className="bg-slate-50/50 p-4.5 rounded-xl border border-slate-100">
+                        <span className="text-xs font-bold text-emerald-800 tracking-wider block mb-1.5">本次期初能力行為現況</span>
+                        <p className="text-xs sm:text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">
+                          {currentCase.initialBehavior || '尚未填寫能力現況描述...'}
+                        </p>
+                      </div>
+                      <div className="bg-slate-50/50 p-4.5 rounded-xl border border-slate-100">
+                        <span className="text-xs font-bold text-emerald-800 tracking-wider block mb-1.5">目標療育行為表現</span>
+                        <p className="text-xs sm:text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">
+                          {currentCase.targetBehavior || '尚未填寫預計達到之目標...'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 服務課堂紀錄表單列表 */}
+                  <div className="p-6 flex-1">
+                    <h3 className="font-bold text-slate-900 text-base sm:text-lg flex items-center gap-2 mb-4">
+                      <Clock className="h-5 w-5 text-emerald-600" />
+                      服務課堂記錄總覽 ({(currentCase.records || []).length})
+                    </h3>
+
+                    {(!currentCase.records || currentCase.records.length === 0) ? (
+                      <div className="text-center py-16 border-2 border-dashed border-slate-200 rounded-2xl">
+                        <Heart className="h-12 w-12 text-slate-200 mx-auto mb-3" />
+                        <p className="text-slate-500 font-semibold text-sm">此個案目前尚無課堂紀錄</p>
+                        <p className="text-slate-400 text-xs mt-1">點擊右上方「新增課堂紀錄」按鈕，撰寫第一堂課的學習進展！</p>
+                      </div>
+                    ) : (
+                      <div className="overflow-hidden border border-slate-200/80 rounded-xl shadow-sm">
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500 font-bold tracking-wider">
+                                <th className="py-3.5 px-4 w-28">上課{currentCase.type === 'weak' ? '月份' : '日期'}</th>
+                                <th className="py-3.5 px-4">療育活動內容與居家建議</th>
+                                <th className="py-3.5 px-4 w-32 text-center">兒童表現評分</th>
+                                <th className="py-3.5 px-4 w-36">家長配合狀態</th>
+                                <th className="py-3.5 px-4 w-20 text-center">管理與維護</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 text-xs sm:text-sm bg-white">
+                              {currentCase.records.map((rec) => (
+                                <tr key={rec.id} className="hover:bg-slate-50/40 transition">
+                                  
+                                  {/* 日期區塊 */}
+                                  <td className="py-3.5 px-4 font-bold text-slate-900 align-top">
+                                    {currentCase.type === 'weak' ? (
+                                      <span className="bg-indigo-50 text-indigo-800 px-2.5 py-1 rounded-md border border-indigo-100">
+                                        {rec.month ? rec.month : '未填'}
+                                      </span>
+                                    ) : (
+                                      <span className="bg-emerald-50 text-emerald-800 px-2.5 py-1 rounded-md border border-emerald-100">
+                                        {rec.date ? rec.date : '未填'}
+                                      </span>
+                                    )}
+                                  </td>
+
+                                  {/* 內容、回饋及建議詳情 */}
+                                  <td className="py-3.5 px-4 align-top">
+                                    <div>
+                                      <span className="font-bold text-slate-800 block mb-0.5">【活動簡述】</span>
+                                      <div className="text-slate-600 bg-slate-50/50 p-2.5 rounded-lg border border-slate-100 whitespace-pre-wrap mb-2">
+                                        {rec.activity}
+                                      </div>
+                                    </div>
+
+                                    {rec.homeSuggestion && (
+                                      <div className="mt-1.5">
+                                        <span className="font-bold text-teal-800 block mb-0.5">【居家活動建議】</span>
+                                        <p className="text-slate-600 pl-1">{rec.homeSuggestion}</p>
+                                      </div>
+                                    )}
+
+                                    {rec.parentFeedback && (
+                                      <div className="mt-2 text-slate-400 italic bg-amber-50/30 p-2 rounded-lg border border-amber-100/40">
+                                        <span className="font-bold text-amber-800 block mb-0.5 text-[11px] not-italic">家長回饋：</span>
+                                        「{rec.parentFeedback}」
+                                      </div>
+                                    )}
+                                  </td>
+
+                                  {/* 表現評分 */}
+                                  <td className="py-3.5 px-4 align-top text-center">
+                                    <span className={`inline-block text-[11px] font-bold px-2.5 py-1.5 rounded-full border shadow-sm ${getScoreColor(rec.score)}`}>
+                                      {getScoreText(rec.score)}
+                                    </span>
+                                  </td>
+
+                                  {/* 家長配合執行進展 */}
+                                  <td className="py-3.5 px-4 align-top">
+                                    <div className="flex flex-col gap-1">
+                                      <div className="text-slate-700 font-semibold">
+                                        狀況：
+                                        <span className="ml-1 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100 font-bold">
+                                          {rec.parentStatus === '✔' ? '✔ 可順利執行' : 
+                                           rec.parentStatus === '✖' ? '✖ 有困難無法執行' : 
+                                           rec.parentStatus === 'Δ' ? 'Δ 需指導' : '○ 已達成'}
+                                        </span>
+                                      </div>
+                                      <div className="text-[11px] text-slate-400 mt-1">
+                                        簽章：<span className="text-slate-600 font-bold">{rec.parentSignature || '手寫簽署'}</span>
+                                      </div>
+                                    </div>
+                                  </td>
+
+                                  {/* 操作控制 */}
+                                  <td className="py-3.5 px-4 align-top text-center">
+                                    <div className="flex justify-center items-center gap-1">
+                                      <button
+                                        onClick={() => openEditRecord(rec)}
+                                        className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition"
+                                        title="編輯紀錄"
+                                      >
+                                        <Edit className="h-4 w-4" />
+                                      </button>
+                                      <button
+                                        onClick={() => handleDeleteRecord(rec.id)}
+                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-slate-100 rounded-lg transition"
+                                        title="刪除紀錄"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    </div>
+                                  </td>
+
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                </div>
+              ) : (
+                <div className="flex-1 bg-white rounded-2xl shadow-sm border border-slate-200 p-8 flex flex-col items-center justify-center text-center min-h-[450px]">
+                  <div className="bg-emerald-50 p-4 rounded-full mb-4">
+                    <FileText className="h-16 w-16 text-emerald-600 stroke-[1.5]" />
+                  </div>
+                  <h3 className="text-xl font-bold text-slate-900">歡迎使用早期/弱勢療育記錄管理網頁系統</h3>
+                  <p className="text-slate-500 text-sm max-w-md mt-2 leading-relaxed">
+                    請從左側清單選擇欲管理的個案，或者直接新增一個全新個案。系統將自動生成符合官方補助標準的早期與弱勢療育服務記錄表！
+                  </p>
+                  <button
+                    onClick={() => { resetCaseForm(); setShowCaseModal(true); }}
+                    className="mt-6 inline-flex items-center px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-md text-sm transition"
+                  >
+                    <Plus className="h-5 w-5 mr-1.5" /> 建立第一筆個案資料
+                  </button>
+                </div>
+              )}
+            </div>
+
+          </div>
+        )}
+      </main>
+
+      {/* 網頁頁腳 */}
+      <footer className="bg-slate-100 border-t border-slate-200 py-6 mt-12 print:hidden text-center text-xs text-slate-500">
+        <div className="max-w-7xl mx-auto px-4">
+          <p className="font-medium">臺中市早期療育與弱勢療育服務紀錄個案網頁系統</p>
+          <p className="mt-1 text-slate-400">符合中國醫藥大學孫世恆副教授編制規範 | 適用每週(早療)及每月(弱療)撰寫需求</p>
+        </div>
+      </footer>
+
+      {/* ==========================================
+         MODAL 1: 新增 / 編輯個案 MODAL
+         ========================================== */}
+      {showCaseModal && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden overflow-y-auto">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden my-8 transform transition-all border border-slate-200">
+            <div className="p-5 bg-emerald-700 text-white flex justify-between items-center">
+              <h3 className="text-lg font-bold flex items-center gap-2">
+                <User className="h-5 w-5 text-emerald-100" />
+                {caseForm.id ? '修改個案基本資料' : '新增兒童個案資料'}
+              </h3>
+              <button 
+                onClick={() => setShowCaseModal(false)}
+                className="text-white/80 hover:text-white font-bold text-2xl"
+              >&times;</button>
+            </div>
+            
+            <form onSubmit={handleSaveCase} className="p-6 space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">兒童姓名 *</label>
+                  <input
+                    type="text"
+                    required
+                    value={caseForm.name}
+                    onChange={e => setCaseForm({...caseForm, name: e.target.value})}
+                    placeholder="王小明"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">療育紀錄表類型 *</label>
+                  <select
+                    value={caseForm.type}
+                    onChange={e => setCaseForm({...caseForm, type: e.target.value})}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  >
+                    <option value="early">早療服務記錄表 (每週一次 / 適用學齡前)</option>
+                    <option value="weak">弱療服務記錄表 (每月一次 / 適用國小)</option>
+                  </select>
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">兒童生日</label>
+                  <input
+                    type="date"
+                    value={caseForm.birthday}
+                    onChange={e => setCaseForm({...caseForm, birthday: e.target.value})}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">主要照顧者姓名</label>
+                  <input
+                    type="text"
+                    value={caseForm.caregiver}
+                    onChange={e => setCaseForm({...caseForm, caregiver: e.target.value})}
+                    placeholder="媽媽 林美莉"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">聯絡電話</label>
+                  <input
+                    type="text"
+                    value={caseForm.phone}
+                    onChange={e => setCaseForm({...caseForm, phone: e.target.value})}
+                    placeholder="0912-345678"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">療育人員姓名</label>
+                  <input
+                    type="text"
+                    value={caseForm.therapist}
+                    onChange={e => setCaseForm({...caseForm, therapist: e.target.value})}
+                    placeholder="陳物理治療師"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">專業別 (職別)</label>
+                  <input
+                    type="text"
+                    value={caseForm.specialty}
+                    onChange={e => setCaseForm({...caseForm, specialty: e.target.value})}
+                    placeholder="物理治療 (PT)"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">療育起日</label>
+                    <input
+                      type="date"
+                      value={caseForm.startDate}
+                      onChange={e => setCaseForm({...caseForm, startDate: e.target.value})}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">療育迄日</label>
+                    <input
+                      type="date"
+                      value={caseForm.endDate}
+                      onChange={e => setCaseForm({...caseForm, endDate: e.target.value})}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">本次期初能力行為描述</label>
+                <textarea
+                  rows="3"
+                  value={caseForm.initialBehavior}
+                  onChange={e => setCaseForm({...caseForm, initialBehavior: e.target.value})}
+                  placeholder="請敘述本次期初能力，例如：能單腳站立2秒、能手眼協調指出正確的對象圖卡。"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                ></textarea>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">療育目標行為描述</label>
+                <textarea
+                  rows="3"
+                  value={caseForm.targetBehavior}
+                  onChange={e => setCaseForm({...caseForm, targetBehavior: e.target.value})}
+                  placeholder="請敘述目標行為，例如：能獨立且穩定進行單腳連續跳躍 3 次。"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                ></textarea>
+              </div>
+
+              <div className="pt-4 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCaseModal(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-sm"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-sm shadow"
+                >
+                  儲存個案
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==========================================
+         MODAL 2: 新增 / 編輯課堂記錄 MODAL
+         ========================================== */}
+      {showRecordModal && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden overflow-y-auto">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden my-8 transform transition-all border border-slate-200">
+            <div className="p-5 bg-emerald-700 text-white flex justify-between items-center">
+              <h3 className="text-lg font-bold flex items-center gap-2">
+                <FileText className="h-5 w-5 text-emerald-100" />
+                {recordForm.id ? '修改療育服務紀錄' : '新增療育服務紀錄'}
+              </h3>
+              <button 
+                onClick={() => setShowRecordModal(false)}
+                className="text-white/80 hover:text-white font-bold text-2xl"
+              >&times;</button>
+            </div>
+            
+            <form onSubmit={handleSaveRecord} className="p-6 space-y-4">
+              
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {currentCase?.type === 'early' ? (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">上課日期 *</label>
+                    <input
+                      type="date"
+                      required
+                      value={recordForm.date}
+                      onChange={e => setRecordForm({...recordForm, date: e.target.value})}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">課堂月份 (弱療適用) *</label>
+                    <input
+                      type="month"
+                      required
+                      value={recordForm.month}
+                      onChange={e => setRecordForm({...recordForm, month: e.target.value})}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">個案兒童本次表現評分 *</label>
+                  <select
+                    value={recordForm.score}
+                    onChange={e => setRecordForm({...recordForm, score: e.target.value})}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  >
+                    <option value="3">超過目標行為 (3分)</option>
+                    <option value="2">達到目標行為 (2分)</option>
+                    <option value="1">未達目標但有進步 (1分)</option>
+                    <option value="0">與期初能力現況一樣 (0分)</option>
+                    <option value="-1">比期初退步 (-1分)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">療育活動內容簡述 *</label>
+                <textarea
+                  rows="3"
+                  required
+                  value={recordForm.activity}
+                  onChange={e => setRecordForm({...recordForm, activity: e.target.value})}
+                  placeholder="請簡要描述上課活動，例如：訓練精細動作。以鑷子夾取紅色球並準確放入杯中。"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                ></textarea>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">居家活動建議 (供家長在家執行)</label>
+                <textarea
+                  rows="2"
+                  value={recordForm.homeSuggestion}
+                  onChange={e => setRecordForm({...recordForm, homeSuggestion: e.target.value})}
+                  placeholder="例如：可使用晾衣夾夾卡片，訓練指頭核心肌力與握力，每日 15 次。"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                ></textarea>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">家長居家活動執行狀況 *</label>
+                  <select
+                    value={recordForm.parentStatus}
+                    onChange={e => setRecordForm({...recordForm, parentStatus: e.target.value})}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  >
+                    <option value="✔">✔ 可順利執行</option>
+                    <option value="✖">✖ 有困難無法執行</option>
+                    <option value="Δ">Δ 需要療育人員指導</option>
+                    <option value="○">○ 已達成不需繼續執行</option>
+                  </select>
+                </div>
+                
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">家長簽名 (手寫紙本簽章請留空)</label>
+                  <input
+                    type="text"
+                    value={recordForm.parentSignature}
+                    onChange={e => setRecordForm({...recordForm, parentSignature: e.target.value})}
+                    placeholder="若欲留至紙本手簽，此欄位可留空"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">家長回饋 / 進度回報</label>
+                <textarea
+                  rows="2"
+                  value={recordForm.parentFeedback}
+                  onChange={e => setRecordForm({...recordForm, parentFeedback: e.target.value})}
+                  placeholder="例如：在家有用曬衣夾練習，感覺手指力量和注意力有提升。"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                ></textarea>
+              </div>
+
+              <div className="pt-4 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowRecordModal(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-sm"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-sm shadow"
+                >
+                  儲存課堂紀錄
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==========================================
+         自訂對話框 DIALOG MODAL (安全替代 alert & confirm)
+         ========================================== */}
+      {dialog.isOpen && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden animate-fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 border border-slate-200 text-center">
+            {dialog.type === 'confirm' ? (
+              <HelpCircle className="h-12 w-12 text-amber-500 mx-auto mb-3 stroke-[1.5]" />
+            ) : (
+              <CheckCircle2 className="h-12 w-12 text-emerald-500 mx-auto mb-3 stroke-[1.5]" />
+            )}
+            <h4 className="text-base font-bold text-slate-900 mb-1.5">{dialog.title}</h4>
+            <p className="text-xs text-slate-600 mb-5 leading-relaxed">{dialog.message}</p>
+            
+            <div className="flex justify-center gap-2">
+              {dialog.type === 'confirm' && (
+                <button
+                  onClick={dialog.onCancel}
+                  className="px-4 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs"
+                >
+                  取消
+                </button>
+              )}
+              <button
+                onClick={dialog.onConfirm}
+                className="px-5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs shadow"
+              >
+                確定
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
+
+// ===================================================
+// A4 列印模板元件 (高度還原孫世恆教授 Word 排版)
+// ===================================================
+function PrintTemplate({ caseData, formatROCDate }) {
+  const { 
+    name, 
+    birthday, 
+    startDate, 
+    endDate, 
+    caregiver, 
+    phone, 
+    therapist, 
+    specialty, 
+    initialBehavior, 
+    targetBehavior, 
+    records = [],
+    type
+  } = caseData;
+
+  // 為維持 A4 一頁 2 筆療育紀錄的完美排版，在此進行 2 筆為一組的分頁切割
+  const chunkSize = 2;
+  const pageChunks = [];
+  for (let i = 0; i < Math.max(records.length, 1); i += chunkSize) {
+    pageChunks.push(records.slice(i, i + chunkSize));
+  }
+
+  const formatPeriod = () => {
+    const startStr = startDate ? formatROCDate(startDate) : '    年  月  日';
+    const endStr = endDate ? formatROCDate(endDate) : '    年  月  日';
+    return `${startStr} 至 ${endStr}`;
+  };
+
+  return (
+    <div className="print-template text-black bg-white max-w-[800px] mx-auto p-1 font-serif">
+      <style dangerouslySetInnerHTML={{ __html: `
+        @media print {
+          body {
+            background: white !important;
+            color: black !important;
+            font-size: 11pt;
+          }
+          .print-break {
+            page-break-after: always;
+            box-shadow: none !important;
+            border: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+        }
+        .clean-grid th, .clean-grid td {
+          border: 1px solid black;
+          padding: 8px;
+          vertical-align: top;
+        }
+        .clean-grid {
+          border-collapse: collapse;
+        }
+      `}} />
+
+      {pageChunks.map((chunk, pageIdx) => (
+        <div key={pageIdx} className="print-break border border-slate-300 p-8 rounded-lg mb-8 bg-white print:border-0 print:m-0 print:p-0">
+          
+          {/* 孫世恆副教授制定的表頭樣式 */}
+          <div className="text-center mb-4">
+            <h4 className="text-xs font-semibold tracking-wider text-slate-800">中國醫藥大學孫世恆副教授編制</h4>
+            <h2 className="text-xl font-bold border-b-2 border-black inline-block pb-1 mt-1">
+              臺中市早期療育服務記錄表
+            </h2>
+            <div className="text-right text-[11px] text-slate-600 mt-1">
+              （{type === 'weak' ? '弱勢療育/每月一次適用國小' : '早期療育/每週一次適用學齡前'}）
+            </div>
+          </div>
+
+          {/* 兒童基本詳情基本框線 */}
+          <div className="grid grid-cols-1 md:grid-cols-12 border border-black p-3 text-xs mb-3 font-semibold leading-relaxed">
+            <div className="md:col-span-3">兒童姓名：<span className="font-bold underline">{name}</span></div>
+            <div className="md:col-span-3">兒童生日：{birthday ? formatROCDate(birthday) : '  年  月  日'}</div>
+            <div className="md:col-span-6">療育期間：{formatPeriod()}</div>
+            
+            <div className="md:col-span-3">主要照顧者：{caregiver || '                    '}</div>
+            <div className="md:col-span-3">聯絡電話：{phone || '                    '}</div>
+            <div className="md:col-span-3">療育人員：{therapist || '                    '}</div>
+            <div className="md:col-span-3">專業別：{specialty || '                    '}</div>
+          </div>
+
+          {/* 期初與療育目標欄位 */}
+          <table className="w-full text-xs clean-grid mb-4 border-2 border-black">
+            <tbody>
+              <tr>
+                <td className="w-1/2 font-bold bg-slate-50 text-center py-2 border-b-2 border-black">
+                  本次期初能力行為
+                </td>
+                <td className="w-1/2 font-bold bg-slate-50 text-center py-2 border-b-2 border-black">
+                  療育目標行為
+                </td>
+              </tr>
+              <tr>
+                <td className="p-3 h-24 whitespace-pre-wrap font-sans">
+                  {initialBehavior || '（未填寫記錄）'}
+                </td>
+                <td className="p-3 h-24 whitespace-pre-wrap font-sans">
+                  {targetBehavior || '（未填寫記錄）'}
+                </td>
+              </tr>
+              <tr>
+                <td colSpan="2" className="bg-slate-50 text-center font-bold py-1.5 border-t-2 border-b-2 border-black text-xs">
+                  療育服務記錄（請填寫{type === 'weak' ? '月份' : '日期'}）
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          {/* 官方評分指標說明 */}
+          <div className="text-[10px] text-slate-800 bg-slate-50 border border-slate-300 p-2.5 rounded mb-4 leading-relaxed font-sans">
+            <div className="font-bold">兒童表現評分說明：</div>
+            超過目標行為：<strong>3分</strong> | 達到目標行為：<strong>2分</strong> | 未達目標但有進步：<strong>1分</strong> | 與期初能力現況一樣：<strong>0分</strong> | 比期初退步：<strong>-1分</strong>
+          </div>
+
+          {/* 每次課程療育記錄 */}
+          <div className="space-y-6">
+            {chunk.length === 0 ? (
+              // 備用空白手寫表格
+              <BlankRowPlaceholder type={type} />
+            ) : (
+              chunk.map((rec, rIdx) => (
+                <div key={rec.id} className="border-2 border-black rounded overflow-hidden">
+                  
+                  {/* 列印用單筆服務抬頭 */}
+                  <div className="bg-slate-900 text-white px-3 py-1.5 flex justify-between items-center text-[11px] font-bold">
+                    <span>
+                      上課記錄 #{pageIdx * chunkSize + rIdx + 1}
+                    </span>
+                    <span>
+                      兒童得分評定：{rec.score} 分
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-black text-xs font-sans">
+                    
+                    {/* 日期/月份欄位 */}
+                    <div className="md:col-span-2 p-3 bg-slate-50 flex flex-col justify-center items-center text-center">
+                      <span className="text-[10px] text-slate-500 font-bold block mb-1">
+                        {type === 'weak' ? '月份' : '日期'}
+                      </span>
+                      <strong className="text-xs text-slate-900">
+                        {type === 'weak' ? (rec.month ? rec.month : '  年  月') : (rec.date ? formatROCDate(rec.date) : '  年  月  日')}
+                      </strong>
+                    </div>
+
+                    {/* 活動詳情 */}
+                    <div className="md:col-span-6 p-3 flex flex-col gap-2">
+                      <div>
+                        <strong className="text-slate-800 block mb-0.5">療育活動內容簡述：</strong>
+                        <p className="text-slate-900 leading-relaxed whitespace-pre-wrap">{rec.activity || '（無內容描述）'}</p>
+                      </div>
+                      
+                      {rec.homeSuggestion && (
+                        <div className="border-t border-dashed border-slate-300 pt-1.5">
+                          <strong className="text-teal-900 block mb-0.5">居家活動建議：</strong>
+                          <p className="text-slate-800 leading-relaxed whitespace-pre-wrap">{rec.homeSuggestion}</p>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 家長配合執行細節 */}
+                    <div className="md:col-span-4 p-3 bg-slate-50/30 flex flex-col justify-between gap-3">
+                      <div>
+                        <strong className="text-slate-800 block mb-1">家長居家活動執行狀況：</strong>
+                        
+                        <div className="grid grid-cols-2 gap-y-1.5 gap-x-1 text-[10px] mt-1">
+                          <div className="flex items-center gap-1">
+                            <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full font-bold ${rec.parentStatus === '✔' ? 'bg-black text-white' : 'border border-slate-400 text-slate-300'}`}>✔</span>
+                            <span className={rec.parentStatus === '✔' ? 'font-bold' : 'text-slate-400'}>可順利執行</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full font-bold ${rec.parentStatus === '✖' ? 'bg-black text-white' : 'border border-slate-400 text-slate-300'}`}>✖</span>
+                            <span className={rec.parentStatus === '✖' ? 'font-bold' : 'text-slate-400'}>有困難無法</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full font-bold ${rec.parentStatus === 'Δ' ? 'bg-black text-white' : 'border border-slate-400 text-slate-300'}`}>Δ</span>
+                            <span className={rec.parentStatus === 'Δ' ? 'font-bold' : 'text-slate-400'}>需要再指導</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full font-bold ${rec.parentStatus === '○' ? 'bg-black text-white' : 'border border-slate-400 text-slate-300'}`}>○</span>
+                            <span className={rec.parentStatus === '○' ? 'font-bold' : 'text-slate-400'}>已達成不需</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {rec.parentFeedback && (
+                        <div className="border-t border-slate-200 pt-1 text-[10px] text-slate-600">
+                          <strong>家長回饋：</strong>{rec.parentFeedback}
+                        </div>
+                      )}
+
+                      <div className="border-t border-black/80 pt-2 flex justify-between items-center text-xs">
+                        <span className="font-bold">家長簽名/蓋章：</span>
+                        <div className="border-b border-black text-center min-w-[110px] pb-0.5 font-bold text-slate-900 h-6">
+                          {rec.parentSignature}
+                        </div>
+                      </div>
+
+                    </div>
+
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="mt-8 text-right text-[10px] text-slate-400 border-t border-slate-100 pt-2 flex justify-between font-sans">
+            <span>※ 居家活動符號說明：✔可順利執行，✖有困難無法執行，Δ需要療育指導，○已達成不需繼續。</span>
+            <span>產出時間：{new Date().toLocaleDateString('zh-TW')}</span>
+          </div>
+
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// 空白手寫預留欄位 (供缺少電子紀錄時的手寫備份)
+function BlankRowPlaceholder({ type }) {
+  return (
+    <div className="border-2 border-black rounded overflow-hidden">
+      <div className="bg-slate-100 px-3 py-1.5 flex justify-between items-center text-[11px] font-bold text-slate-600">
+        <span>手寫備份空欄位</span>
+        <span>表現得分：_______ 分</span>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-black text-xs h-36 font-sans">
+        <div className="md:col-span-2 p-3 bg-slate-50 flex flex-col justify-center items-center text-center">
+          <span className="text-[10px] text-slate-500 font-bold block mb-1">
+            {type === 'weak' ? '月份' : '上課日期'}
+          </span>
+          <div className="w-16 border-b border-black h-6 mt-2"></div>
+        </div>
+        <div className="md:col-span-6 p-3">
+          <strong className="text-slate-700 block mb-1">療育活動內容簡述與居家指導建議：</strong>
+          <div className="h-4 border-b border-dashed border-slate-300 mt-4"></div>
+          <div className="h-4 border-b border-dashed border-slate-300 mt-4"></div>
+        </div>
+        <div className="md:col-span-4 p-3 flex flex-col justify-between">
+          <div>
+            <strong className="text-slate-700 block mb-1">家長活動執行狀況：</strong>
+            <div className="flex gap-3 text-[10px] mt-2">
+              <span>[ ] ✔ 可執行</span>
+              <span>[ ] ✖ 困難</span>
+              <span>[ ] Δ 需指導</span>
+              <span>[ ] ○ 達成</span>
+            </div>
+          </div>
+          <div className="flex justify-between items-center pt-2 border-t border-black">
+            <span>家長簽章：</span>
+            <div className="w-24 border-b border-black h-5"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
